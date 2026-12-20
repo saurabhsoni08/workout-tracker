@@ -1,0 +1,6 @@
+.claude/
+CLAUDE.md
+docs/
+*.csv
+.DS_Store
+Thumbs.db

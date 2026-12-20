@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Workout Tracker</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">
+      <h1>Workout Tracker</h1>
+    </div>
+    <div class="header-actions">
+      <button id="exportBtn" class="btn-outline">Export CSV</button>
+    </div>
+  </header>
+
+  <main class="dashboard">
+    <!-- KPI Summary Strip -->
+    <section class="kpi-strip">
+      <div class="kpi-card">
+        <span class="kpi-label">Total Workouts</span>
+        <span class="kpi-value" id="kpiTotal">0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Exercises</span>
+        <span class="kpi-value" id="kpiExercises">0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Personal Records</span>
+        <span class="kpi-value" id="kpiPRs">0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Volume (kg)</span>
+        <span class="kpi-value" id="kpiVolume">0</span>
+      </div>
+    </section>
+
+    <!-- Log Workout Card -->
+    <section class="log-form-section card">
+      <h2>Log Workout</h2>
+      <form id="workoutForm">
+        <div class="form-grid">
+          <label>
+            <span>Exercise</span>
+            <input type="text" id="exerciseInput" placeholder="e.g., Bench Press" required />
+          </label>
+          <label>
+            <span>Sets</span>
+            <input type="number" id="setsInput" min="1" value="3" required />
+          </label>
+          <label>
+            <span>Reps</span>
+            <input type="number" id="repsInput" min="1" value="10" required />
+          </label>
+          <label>
+            <span>Weight (kg)</span>
+            <input type="number" id="weightInput" min="0" step="0.5" required />
+          </label>
+          <label>
+            <span>Date</span>
+            <input type="date" id="dateInput" required />
+          </label>
+        </div>
+        <button type="submit" class="btn-primary">Log Workout</button>
+      </form>
+    </section>
+
+    <!-- Workout Log Table -->
+    <section class="log-list-section card">
+      <div class="section-header">
+        <h2>Workout Log</h2>
+      </div>
+      <div id="logContainer" class="log-table">
+        <!-- entries rendered here -->
+      </div>
+    </section>
+
+    <!-- Progress Chart -->
+    <section class="chart-section card">
+      <div class="section-header">
+        <h2>Progress Chart</h2>
+      </div>
+      <div class="chart-selector">
+        <label for="chartExercise">Exercise:</label>
+        <select id="chartExercise"></select>
+      </div>
+      <div class="chart-wrapper">
+        <canvas id="progressChart"></canvas>
+        <div id="chartTooltip" class="chart-tooltip" role="tooltip" aria-hidden="true">
+          <div class="tooltip-date"></div>
+          <div class="tooltip-value"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { calculateOneRM, calculateVolume } from './utils/math.js';
+    import { checkNewPR } from './utils/pr.js';
+    import { exportToCSV } from './utils/csv.js';
+
+    // --- State ---
+    let workouts = JSON.parse(localStorage.getItem('workouts')) || [];
+    let nextId = workouts.length ? Math.max(...workouts.map(w => Number(w.id))) + 1 : 1;
+
+    // --- DOM elements ---
+    const form = document.getElementById('workoutForm');
+    const exerciseInput = document.getElementById('exerciseInput');
+    const setsInput = document.getElementById('setsInput');
+    const repsInput = document.getElementById('repsInput');
+    const weightInput = document.getElementById('weightInput');
+    const dateInput = document.getElementById('dateInput');
+    const logContainer = document.getElementById('logContainer');
+    const chartExerciseSelect = document.getElementById('chartExercise');
+    const exportBtn = document.getElementById('exportBtn');
+    const canvas = document.getElementById('progressChart');
+    const tooltip = document.getElementById('chartTooltip');
+
+    const kpiTotal = document.getElementById('kpiTotal');
+    const kpiExercises = document.getElementById('kpiExercises');
+    const kpiPRs = document.getElementById('kpiPRs');
+    const kpiVolume = document.getElementById('kpiVolume');
+
+    // --- Default date ---
+    const today = new Date().toISOString().split('T')[0];
+    dateInput.value = today;
+
+    // --- Core functions ---
+    function save() {
+      localStorage.setItem('workouts', JSON.stringify(workouts));
+    }
+
+    function getExerciseList() {
+      return [...new Set(workouts.map(w => w.exercise))];
+    }
+
+    function updateExerciseSelect() {
+      const exercises = getExerciseList();
+      chartExerciseSelect.innerHTML = '<option value="">All exercises</option>' +
+        exercises.map(e => `<option value="${e}">${e}</option>`).join('');
+    }
+
+    function calculatePRStatus(entry) {
+      const priorEntries = workouts.filter(w => w.exercise === entry.exercise && w.date < entry.date);
+      const history = priorEntries.map(w => ({
+        exercise: w.exercise,
+        bestOneRM: w.oneRM,
+        bestWeight: w.weight
+      }));
+      return checkNewPR(entry, history);
+    }
+
+    function updateKPIs() {
+      const total = workouts.length;
+      const exercises = getExerciseList().length;
+      const prs = workouts.filter(w => w.isPR).length;
+      const volume = workouts.reduce((sum, w) => sum + (w.volume || 0), 0);
+      kpiTotal.textContent = total;
+      kpiExercises.textContent = exercises;
+      kpiPRs.textContent = prs;
+      kpiVolume.textContent = volume.toLocaleString();
+    }
+
+    function renderLog() {
+      if (workouts.length === 0) {
+        logContainer.innerHTML = '<p class="empty">No workouts logged yet.</p>';
+        return;
+      }
+
+      // Sort newest first
+      const sorted = [...workouts].sort((a, b) => new Date(b.date) - new Date(a.date));
+
+      logContainer.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Exercise</th>
+              <th>Sets</th>
+              <th>Reps</th>
+              <th>Weight (kg)</th>
+              <th>1RM</th>
+              <th>Volume (kg)</th>
+              <th>PR</th>
+              <th>Delete</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${sorted.map(w => `
+              <tr class="${w.isPR ? 'pr-row' : ''}">
+                <td data-label="Date">${w.date}</td>
+                <td data-label="Exercise">${w.exercise}</td>
+                <td data-label="Sets">${w.sets}</td>
+                <td data-label="Reps">${w.reps}</td>
+                <td data-label="Weight (kg)">${w.weight}</td>
+                <td data-label="1RM">${w.oneRM.toFixed(1)}</td>
+                <td data-label="Volume (kg)">${w.volume}</td>
+                <td class="${w.isPR ? 'pr-badge' : ''}" data-label="PR">${w.isPR ? 'PR!' : ''}</td>
+                <td data-label="Delete"><button type="button" class="btn-delete" onclick="deleteWorkout('${w.id}')">Delete</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function deleteWorkout(id) {
+      if (!confirm('Delete this workout?')) return;
+      workouts = workouts.filter(w => String(w.id) !== String(id));
+      save();
+      updateExerciseSelect();
+      renderLog();
+      renderChart();
+      updateKPIs();
+    }
+
+    // --- High-DPI chart rendering with hover tooltips ---
+    let chartHoverIndex = null;
+
+    function getCanvasSize() {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      return { width: rect.width, height: rect.height, dpr };
+    }
+
+    function resizeCanvas() {
+      const { width, height, dpr } = getCanvasSize();
+      canvas.width = Math.max(width * dpr, 1);
+      canvas.height = Math.max(height * dpr, 1);
+      canvas.style.width = width + 'px';
+      canvas.style.height = height + 'px';
+    }
+
+    function mapX(i, count, padding, plotWidth) {
+      return padding + (i / (count - 1 || 1)) * plotWidth;
+    }
+
+    function mapY(value, min, max, padding, plotHeight) {
+      const range = max - min || 10;
+      return padding + plotHeight - ((value - min) / range) * plotHeight;
+    }
+
+    function renderChart() {
+      const { width, height, dpr } = getCanvasSize();
+      const ctx = canvas.getContext('2d');
+
+      const selectedExercise = chartExerciseSelect.value;
+
+      // Clear canvas
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(dpr, dpr);
+
+      // Filter entries
+      let entries = workouts.filter(w => selectedExercise ? w.exercise === selectedExercise : true);
+      entries = [...entries].sort((a, b) => new Date(a.date) - new Date(b.date));
+
+      if (entries.length === 0) {
+        ctx.font = '14px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = '#93a0b4';
+        ctx.textAlign = 'center';
+        ctx.fillText('No data available', width / 2, height / 2);
+        ctx.resetTransform();
+        return;
+      }
+
+      const padding = 44;
+      const plotWidth = width - padding * 2;
+      const plotHeight = height - padding * 2 - 24; // leave room for x-axis labels
+
+      const max1RM = Math.max(...entries.map(e => e.oneRM));
+      const min1RM = Math.min(...entries.map(e => e.oneRM));
+
+      const points = entries.map((entry, i) => ({
+        x: mapX(i, entries.length, padding, plotWidth),
+        y: mapY(entry.oneRM, min1RM, max1RM, padding, plotHeight),
+        entry,
+        index: i
+      }));
+
+      // Gradient fill under the line
+      const gradient = ctx.createLinearGradient(0, padding, 0, height - padding);
+      gradient.addColorStop(0, 'rgba(217, 164, 65, 0.18)');
+      gradient.addColorStop(1, 'rgba(217, 164, 65, 0.02)');
+
+      ctx.beginPath();
+      points.forEach((p, i) => {
+        if (i === 0) ctx.moveTo(p.x, height - padding);
+        else ctx.lineTo(p.x, height - padding);
+      });
+      points.forEach((p, i) => {
+        ctx.lineTo(p.x, p.y);
+      });
+      ctx.lineTo(points[points.length - 1].x, height - padding);
+      ctx.closePath();
+      ctx.fillStyle = gradient;
+      ctx.fill();
+
+      // Data line
+      ctx.beginPath();
+      points.forEach((p, i) => {
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.strokeStyle = '#d9a441';
+      ctx.lineWidth = 2.5;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      // Points + hover tooltip
+      points.forEach((p) => {
+        const isHover = chartHoverIndex !== null && p.index === chartHoverIndex;
+        const radius = isHover ? 6 : 4;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = p.entry.isPR ? '#fbbf24' : '#d9a441';
+        ctx.fill();
+        ctx.strokeStyle = '#0a0e16';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        if (isHover) {
+          const dateLabel = p.entry.date;
+          const valueLabel = p.entry.oneRM.toFixed(1) + ' kg 1RM';
+          const rect = canvas.getBoundingClientRect();
+          showTooltip(rect.left + p.x / dpr, rect.top + (p.y - 18) / dpr, dateLabel, valueLabel);
+        }
+      });
+
+      // Axis labels
+      ctx.fillStyle = '#93a0b4';
+      ctx.font = '12px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('1RM (kg)', width / 2, height - 6);
+
+      ctx.textAlign = 'right';
+      ctx.fillText(max1RM.toFixed(1), padding - 10, padding + 4);
+      ctx.fillText(min1RM.toFixed(1), padding - 10, height - padding - 4);
+
+      // X-axis date labels (first and last)
+      ctx.textAlign = 'left';
+      ctx.fillText(entries[0].date, padding, height - padding + 18);
+      ctx.textAlign = 'right';
+      ctx.fillText(entries[entries.length - 1].date, width - padding, height - padding + 18);
+
+      ctx.resetTransform();
+    }
+
+    function showTooltip(x, y, dateLabel, valueLabel) {
+      tooltip.style.left = x + 'px';
+      tooltip.style.top = y + 'px';
+      tooltip.querySelector('.tooltip-date').textContent = dateLabel;
+      tooltip.querySelector('.tooltip-value').textContent = valueLabel;
+      tooltip.setAttribute('aria-hidden', 'false');
+      tooltip.style.opacity = '1';
+    }
+
+    function hideTooltip() {
+      tooltip.setAttribute('aria-hidden', 'true');
+      tooltip.style.opacity = '0';
+      chartHoverIndex = null;
+      renderChart();
+    }
+
+    // --- Event handlers ---
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+
+      const entry = {
+        id: String(nextId++),
+        exercise: exerciseInput.value.trim(),
+        sets: parseInt(setsInput.value, 10),
+        reps: parseInt(repsInput.value, 10),
+        weight: parseFloat(weightInput.value),
+        date: dateInput.value,
+        oneRM: calculateOneRM(parseFloat(weightInput.value), parseInt(repsInput.value, 10)),
+        volume: calculateVolume(parseInt(setsInput.value, 10), parseInt(repsInput.value, 10), parseFloat(weightInput.value))
+      };
+
+      const prResult = calculatePRStatus(entry);
+      entry.isPR = prResult.isPR;
+
+      workouts.push(entry);
+      save();
+      updateExerciseSelect();
+      renderLog();
+      renderChart();
+      updateKPIs();
+      form.reset();
+      dateInput.value = today;
+    });
+
+    exportBtn.addEventListener('click', () => {
+      const csv = exportToCSV(workouts);
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'workout-log.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    chartExerciseSelect.addEventListener('change', () => {
+      chartHoverIndex = null;
+      hideTooltip();
+      renderChart();
+    });
+
+    // Chart hover interactions
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      const selectedExercise = chartExerciseSelect.value;
+      let entries = workouts.filter(w => selectedExercise ? w.exercise === selectedExercise : true);
+      entries = [...entries].sort((a, b) => new Date(a.date) - new Date(b.date));
+      if (entries.length === 0) return;
+
+      const { width, height } = getCanvasSize();
+      const padding = 44;
+      const plotWidth = width - padding * 2;
+      const plotHeight = height - padding * 2 - 24;
+      const max1RM = Math.max(...entries.map(e => e.oneRM));
+      const min1RM = Math.min(...entries.map(e => e.oneRM));
+
+      // Find nearest point within a tolerance
+      const tolerance = 20;
+      let nearest = null;
+      let nearestDist = Infinity;
+      entries.forEach((entry, i) => {
+        const x = mapX(i, entries.length, padding, plotWidth);
+        const y = mapY(entry.oneRM, min1RM, max1RM, padding, plotHeight);
+        const d = Math.hypot(mx - x, my - y);
+        if (d < tolerance && d < nearestDist) {
+          nearestDist = d;
+          nearest = i;
+        }
+      });
+
+      if (nearest !== null && chartHoverIndex !== nearest) {
+        chartHoverIndex = nearest;
+        renderChart();
+      } else if (nearest === null && chartHoverIndex !== null) {
+        chartHoverIndex = null;
+        renderChart();
+      }
+    });
+
+    canvas.addEventListener('mouseleave', hideTooltip);
+
+    window.addEventListener('resize', () => {
+      resizeCanvas();
+      renderChart();
+    });
+
+    // --- Initial render ---
+    resizeCanvas();
+    updateExerciseSelect();
+    renderLog();
+    renderChart();
+    updateKPIs();
+  </script>
+</body>
+</html>
